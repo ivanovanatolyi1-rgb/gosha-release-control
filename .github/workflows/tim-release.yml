@@ -1,0 +1,57 @@
+name: Tim protected release
+run-name: Tim release · ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact merged and tested Tim commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && github.actor == 'ivanovanatolyi1-rgb' && github.triggering_actor == 'ivanovanatolyi1-rgb' && github.run_attempt == 1
+    environment: tim-ci-read
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      files: ${{ steps.verify.outputs.files }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - id: verify
+        env:
+          REQUEST_SHA: ${{ inputs.sha }}
+          TIM_PRIVATE_CI_TOKEN: ${{ secrets.TIM_PRIVATE_CI_TOKEN }}
+        run: python3 scripts/tim_release.py verify
+
+  publish:
+    name: Approve Tim exact SHA ${{ needs.verify.outputs.sha }}
+    if: needs.verify.outputs.sha != ''
+    needs: verify
+    environment: tim-production
+    concurrency:
+      group: tim-manifest-publication
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify the owner approval and sign only the tested metadata
+        env:
+          CHECKED_SHA: ${{ needs.verify.outputs.sha }}
+          CHECKED_FILES: ${{ needs.verify.outputs.files }}
+          GH_TOKEN: ${{ github.token }}
+          TIM_RELEASE_SIGNING_KEY: ${{ secrets.TIM_RELEASE_SIGNING_KEY }}
+          TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
+          GOSHA_SIGNING_PUBLIC: ${{ vars.GOSHA_APPROVER_SSH_PUBLIC_KEY }}
+          CONTROLLER_MIGRATION_PUBLIC: ${{ vars.TIM_CONTROLLER_MIGRATION_PUBLIC }}
+        run: python3 scripts/tim_release.py publish
