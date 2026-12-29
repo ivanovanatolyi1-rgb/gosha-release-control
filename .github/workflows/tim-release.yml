@@ -22,7 +22,7 @@ jobs:
       github.run_attempt == 1 &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'schedule' && vars.TIM_AUTO_RELEASE_ENABLED == '1'))
-    environment: tim-ci-read
+    environment: gosha-ci-read
     concurrency:
       group: tim-release-request
       cancel-in-progress: false
@@ -44,7 +44,7 @@ jobs:
           REQUEST_AUTOMATIC: ${{ github.event_name == 'schedule' }}
           GH_TOKEN: ${{ github.token }}
           TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
-          TIM_PRIVATE_CI_TOKEN: ${{ secrets.TIM_PRIVATE_CI_TOKEN }}
+          TIM_PRIVATE_CI_TOKEN: ${{ secrets.GOSHA_PRIVATE_CI_TOKEN }}
         run: python3 scripts/tim_release.py verify
 
   publish:
