@@ -1,7 +1,9 @@
 name: Tim protected release
-run-name: Tim release · ${{ inputs.sha }}
+run-name: Shara release · ${{ inputs.sha || 'automatic candidate' }}
 
 on:
+  schedule:
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
       sha:
@@ -14,8 +16,19 @@ permissions:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main' && github.ref_protected && github.actor == 'ivanovanatolyi1-rgb' && github.triggering_actor == 'ivanovanatolyi1-rgb' && github.run_attempt == 1
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor == 'ivanovanatolyi1-rgb' && github.triggering_actor == 'ivanovanatolyi1-rgb' &&
+      github.run_attempt == 1 &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.TIM_AUTO_RELEASE_ENABLED == '1'))
     environment: tim-ci-read
+    concurrency:
+      group: tim-release-request
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
@@ -23,11 +36,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          persist-credentials: false
+          persist-credentials: true
       - run: python3 -m unittest discover -s tests -v
       - id: verify
         env:
           REQUEST_SHA: ${{ inputs.sha }}
+          REQUEST_AUTOMATIC: ${{ github.event_name == 'schedule' }}
+          GH_TOKEN: ${{ github.token }}
+          TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
           TIM_PRIVATE_CI_TOKEN: ${{ secrets.TIM_PRIVATE_CI_TOKEN }}
         run: python3 scripts/tim_release.py verify
 
