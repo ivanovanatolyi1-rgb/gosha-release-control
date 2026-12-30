@@ -1,0 +1,63 @@
+name: Gosha controller migration
+run-name: Controller migration · ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact owner-merged private SHA (controller migration, not app release)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gosha-controller-migration-signing
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.run_attempt == 1 &&
+      github.actor == 'ivanovanatolyi1-rgb' &&
+      github.triggering_actor == 'ivanovanatolyi1-rgb'
+    environment: gosha-ci-read
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.checked.outputs.sha }}
+      digest: ${{ steps.checked.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - id: checked
+        env:
+          REQUEST_SHA: ${{ inputs.sha }}
+          GOSHA_PRIVATE_CI_TOKEN: ${{ secrets.GOSHA_PRIVATE_CI_TOKEN }}
+        run: python3 -m scripts.controller_release check
+
+  publish:
+    name: Approve ROOT controller SHA ${{ needs.check.outputs.sha }}
+    if: needs.check.outputs.sha != ''
+    needs: check
+    environment: gosha-production
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify explicit owner approval and sign only controller manifest
+        env:
+          REQUEST_SHA: ${{ inputs.sha }}
+          TESTED_SHA: ${{ needs.check.outputs.sha }}
+          TESTED_DIGEST: ${{ needs.check.outputs.digest }}
+          CONTROL_RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.GOSHA_RELEASE_SIGNING_KEY }}
+          SIGNING_PUBLIC: ${{ vars.GOSHA_APPROVER_SSH_PUBLIC_KEY }}
+        run: python3 -m scripts.controller_release publish
