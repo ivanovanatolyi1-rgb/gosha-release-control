@@ -59,6 +59,7 @@ jobs:
           REQUEST_SHA: ${{ inputs.sha }}
           SIGNING_PUBLIC: ${{ vars.GOSHA_APPROVER_SSH_PUBLIC_KEY }}
           REQUEST_OPERATION: ${{ inputs.operation }}
+          GOSHA_ROUTINE_PREVIEW: ${{ vars.GOSHA_ROUTINE_PREVIEW }}
           GH_TOKEN: ${{ github.token }}
           CONTROL_RUN_ID: ${{ github.run_id }}
           GOSHA_PRIVATE_CI_TOKEN: ${{ secrets.GOSHA_PRIVATE_CI_TOKEN }}

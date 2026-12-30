@@ -33,6 +33,9 @@ jobs:
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
       files: ${{ steps.verify.outputs.files }}
+      mode: ${{ steps.verify.outputs.mode }}
+      baseline: ${{ steps.verify.outputs.baseline }}
+      ci: ${{ steps.verify.outputs.ci }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -42,15 +45,32 @@ jobs:
         env:
           REQUEST_SHA: ${{ inputs.sha }}
           REQUEST_AUTOMATIC: ${{ github.event_name == 'schedule' }}
+          ROUTINE_ENABLED: ${{ vars.TIM_ROUTINE_RELEASE }}
           GH_TOKEN: ${{ github.token }}
           TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
           TIM_PRIVATE_CI_TOKEN: ${{ secrets.GOSHA_PRIVATE_CI_TOKEN }}
         run: python3 scripts/tim_release.py verify
 
-  publish:
-    name: Approve Tim exact SHA ${{ needs.verify.outputs.sha }}
-    if: needs.verify.outputs.sha != ''
+  review:
+    name: Review exceptional Tim SHA
     needs: verify
+    if: needs.verify.outputs.sha != '' && needs.verify.outputs.mode == 'review'
+    environment: routine-release-review
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Review gate completed; publication verifies the owner decision."
+
+  publish:
+    name: Publish exact Tim SHA ${{ needs.verify.outputs.sha }}
+    if: >-
+      always() && !cancelled() && needs.verify.result == 'success' &&
+      needs.verify.outputs.sha != '' &&
+      ((needs.verify.outputs.mode == 'review' && needs.review.result == 'success') ||
+       ((needs.verify.outputs.mode == 'legacy' || needs.verify.outputs.mode == 'routine') &&
+        needs.review.result == 'skipped'))
+    needs: [verify, review]
     environment: tim-production
     concurrency:
       group: tim-manifest-publication
@@ -65,6 +85,10 @@ jobs:
         env:
           CHECKED_SHA: ${{ needs.verify.outputs.sha }}
           CHECKED_FILES: ${{ needs.verify.outputs.files }}
+          RELEASE_MODE: ${{ needs.verify.outputs.mode }}
+          BASELINE_SHA: ${{ needs.verify.outputs.baseline }}
+          PRIVATE_CI_RUN: ${{ needs.verify.outputs.ci }}
+          ROUTINE_ENABLED: ${{ vars.TIM_ROUTINE_RELEASE }}
           GH_TOKEN: ${{ github.token }}
           TIM_RELEASE_SIGNING_KEY: ${{ secrets.TIM_RELEASE_SIGNING_KEY }}
           TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
