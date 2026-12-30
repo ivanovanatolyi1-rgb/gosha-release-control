@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 import release
+import routine_policy
 
 FILES = ('gosha/tim.py','tests/test_tim.py')
 REF = 'refs/heads/release/tim'
@@ -119,12 +120,12 @@ def reserve_request(sha, ci, files, run, private_token, public_token, public,
     release.write_branch(REQUEST_REF, 'requests.json', data, parent)
 
 
-def verify_owner(run_id, token, fetch=release.api):
+def verify_owner(run_id, token, fetch=release.api, *, environment=ENVIRONMENT):
     reviews=fetch(f'repos/{release.PUBLIC}/actions/runs/{run_id}/approvals',token)
     decisions=[r.get('state') for r in reviews if (r.get('user') or {}).get('id')==release.OWNER_ID
-               and any(e.get('name')==ENVIRONMENT for e in r.get('environments',[]))]
+               and any(e.get('name')==environment for e in r.get('environments',[]))]
     if not decisions or any(item!='approved' for item in decisions):
-        raise ValueError('No verified owner approval in tim-production')
+        raise ValueError('No verified owner approval in the required environment')
 
 
 def sign(sha,run_id,sequence,files,pem,public):
@@ -156,17 +157,29 @@ def main():
         private_token = os.environ['TIM_PRIVATE_CI_TOKEN']
         try:
             sha, ci, files = verified_candidate(requested, private_token)
+            enabled = os.environ.get('ROUTINE_ENABLED', '')
+            baseline = signed_pointer(os.environ['TIM_RELEASE_SIGNING_PUBLIC']).get('sha', '') if enabled == '1' else ''
+            mode, baseline = routine_policy.select('tim', enabled, baseline, sha, private_token, release.api)
             reserve_request(sha, ci, files, int(os.environ['GITHUB_RUN_ID']), private_token,
                             os.environ['GH_TOKEN'], os.environ['TIM_RELEASE_SIGNING_PUBLIC'], automatic)
         except release.NotReady as exc:
             print(f'No eligible Tim release: {exc}')
             return
         with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as out:
-            out.write(f'sha={sha}\nfiles={json.dumps(files,separators=(",",":"))}\n')
+            out.write(f'sha={sha}\nfiles={json.dumps(files,separators=(",",":"))}\nmode={mode}\nbaseline={baseline}\nci={ci}\n')
     elif sys.argv[1:]==['publish']:
         run=int(os.environ['GITHUB_RUN_ID']);seq=int(os.environ['GITHUB_RUN_NUMBER'])
-        verify_owner(run,os.environ['GH_TOKEN'])
-        public=os.environ['TIM_RELEASE_SIGNING_PUBLIC']
+        mode = os.environ.get('RELEASE_MODE', 'legacy')
+        token = os.environ['GH_TOKEN']
+        public = os.environ['TIM_RELEASE_SIGNING_PUBLIC']
+        _, entries = release.read_branch(REQUEST_REF, 'requests.json') if mode == 'routine' else (None, [])
+        current = signed_pointer(public) if mode == 'routine' else {}
+        if mode == 'routine' and (not entries or entries[-1].get('files') != json.loads(os.environ['CHECKED_FILES'])):
+            raise ValueError('Tim reservation file digests differ')
+        routine_policy.authorize(
+            mode, os.environ.get('ROUTINE_ENABLED', ''), os.environ.get('BASELINE_SHA', ''),
+            os.environ['CHECKED_SHA'], int(os.environ.get('PRIVATE_CI_RUN', '0')), run,
+            entries, current, lambda env: verify_owner(run, token, environment=env or ENVIRONMENT))
         if public in (os.environ.get('GOSHA_SIGNING_PUBLIC'),os.environ.get('CONTROLLER_MIGRATION_PUBLIC')):
             raise ValueError('Tim requires an independent release key')
         prior,pointer=release.read_branch(REF,'current.json')

@@ -55,3 +55,50 @@ ID приватного CI и ID публичного запуска. Push вы�
 ветку учёта и не редактируйте её вручную. Запись в эту ветку должна
 оставаться у доверенного workflow. Установка и фактическая версия
 подтверждаются отдельно серверным контроллером.
+
+## Routine application release pilot (opt-in; disabled by default)
+
+The Tim channel can use a conservative routine policy after a one-time
+administrator setup. The existing Tim signing key is independent of the
+Gosha release and controller migration keys. No new application key or VDS
+configuration is required for this Tim pilot. It accepts only a protected-main
+owner schedule, exact successful pinned CI, signed forward baseline, complete
+bounded comparison, and an uninterrupted chain of owner-merged PRs. Only
+display-literal changes in two existing Tim status methods qualify; other
+changes (including test, access, budget, workflow or operational changes)
+require explicit review. At publication the reservation and signed baseline
+are rechecked. A path/AST policy is deliberately conservative, not a proof of
+arbitrary Python behavior. Existing server signature/health/rollback remains.
+
+**Do not activate before reviewing and merging this PR and verifying exact-head
+and merge CI.** Verify the public main branch is protected, enforced for
+administrators, and requires the controller CI checks. Stop if that cannot be
+verified. Complete or cancel any obsolete pending Tim release through the normal
+owner flow before changing environments.
+
+1. Create the secret-free environment `routine-release-review`, restricted
+   to main, with the owner as required reviewer. No signing keys go there.
+2. Create repository variable `TIM_ROUTINE_RELEASE=1` (keep
+   `TIM_AUTO_RELEASE_ENABLED=1` if automatic scheduling is desired).
+   Initially leave `tim-production` unchanged. Verify the new review gate
+   on an exceptional request. The signer independently checks exact owner
+   approval for that environment; an empty/unprotected gate cannot authorize.
+3. Only after successful verification, restrict `tim-production` to main
+   and remove its redundant reviewer requirement. Do not alter its signing
+   key or the read-only private CI credential. The routine mode authorizes
+   ordinary eligible releases; exceptional/manual requests retain the
+   keyless owner-review gate. The old mode still requires its original
+   environment approval; if disabling the pilot, restore the original
+   reviewer first, then remove the flag. Never rerun old signing jobs to
+   work around a review decision.
+4. Observe two eligible signed and actually installed releases (not merely
+   GitHub Success), then an exceptional request and a failed check. Until
+   server receipts exist, end-to-end installation is not confirmed.
+
+**Gosha:** `GOSHA_ROUTINE_PREVIEW=1` only prints eligibility after the
+existing candidate checks. It never changes owner approval. The current
+`gosha-production` environment and key also authorize ROOT controller
+migration. Do not remove their reviewers or copy that key to an unreviewed
+environment. To activate Gosha routine publishing, provision an independent
+application-only signing key and verify its narrowly scoped server trust,
+then review a separate activation PR; the root signer remains protected.

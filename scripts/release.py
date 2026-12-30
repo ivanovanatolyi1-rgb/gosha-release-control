@@ -9,6 +9,11 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+if __package__:
+    from . import routine_policy
+else:
+    import routine_policy
+
 PRIVATE = 'ivanovanatolyi1-rgb/moysklad-analytics'
 PRIVATE_ID = 1433526963
 PRIVATE_WORKFLOW = 430561998
@@ -253,6 +258,15 @@ def main():
                 ci = verify_ci(sha, private_token)
             else:
                 sha, ci = discover(private_token)
+            # Shadow-only for Gosha: the existing signer also authorizes controller
+            # migrations. Never select an unreviewed signing path with that key.
+            if automatic and os.environ.get('GOSHA_ROUTINE_PREVIEW') == '1':
+                try:
+                    baseline = read_pointer().get('sha', '')
+                    mode, _ = routine_policy.select('gosha', '1', baseline, sha, private_token, api)
+                    print('Routine policy preview: ' + mode + '; owner approval unchanged')
+                except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+                    print('Routine policy preview unavailable; owner approval unchanged')
             reserve(sha, ci, int(os.environ['CONTROL_RUN_ID']), private_token, os.environ['GH_TOKEN'],
                     automatic=automatic)
             with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
