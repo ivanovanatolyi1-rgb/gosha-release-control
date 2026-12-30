@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import release
+from scripts import release
 
 NAMESPACE = 'gosha-controller-v1'
 REF = 'refs/heads/release/gosha-controller'
