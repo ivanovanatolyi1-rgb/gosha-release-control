@@ -23,6 +23,7 @@ NAMESPACE = 'gosha-release-v1'
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 REF = 'refs/heads/release/gosha'
 TEST_STEP = 'Run python -m unittest discover -s tests -v'
+PUBLIC_KEY = re.compile(r'ssh-ed25519 [A-Za-z0-9+/]+=*\Z')
 
 
 def api(path, token):
@@ -178,19 +179,43 @@ def read_branch(ref, filename):
     return parent, json.loads(git('show', parent + ':' + filename))
 
 
-def read_pointer():
-    _, pointer = read_branch(REF, 'current.json')
+def app_public(env=None, *, required=False):
+    env = os.environ if env is None else env
+    public = env.get('GOSHA_APP_SIGNING_PUBLIC', '')
+    if not public and not required:
+        return ''
+    if (not PUBLIC_KEY.fullmatch(public)
+            or public in (env.get('SIGNING_PUBLIC'), env.get('TIM_RELEASE_SIGNING_PUBLIC'),
+                          env.get('TIM_CONTROLLER_MIGRATION_PUBLIC'))):
+        raise ValueError('A distinct application-only public key is required')
+    return public
+
+
+def verified_pointer(pointer):
     if pointer is None:
         return {}
+    if not isinstance(pointer, dict) or set(pointer) != {'manifest', 'signature'}:
+        raise ValueError('Invalid signed release envelope')
     manifest = pointer['manifest']
-    public = os.environ['SIGNING_PUBLIC']
-    if (not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]+=*', public)
-            or manifest.get('repository_id') != PRIVATE_ID or manifest.get('repository') != PRIVATE
-            or not SHA.fullmatch(manifest.get('sha', ''))):
+    owner = os.environ['SIGNING_PUBLIC']
+    public_keys = [owner]
+    if application := app_public():
+        public_keys.append(application)
+    if (not PUBLIC_KEY.fullmatch(owner)
+            or not isinstance(manifest, dict) or set(manifest) !=
+            {'version', 'repository', 'repository_id', 'sha', 'run_id', 'sequence'}
+            or type(manifest['version']) is not int or manifest['version'] != 1
+            or type(manifest['repository_id']) is not int or manifest['repository_id'] != PRIVATE_ID
+            or manifest['repository'] != PRIVATE or not isinstance(manifest['sha'], str)
+            or not SHA.fullmatch(manifest['sha'])
+            or any(type(manifest[k]) is not int or not 0 < manifest[k] < 2**63
+                   for k in ('run_id', 'sequence'))
+            or not isinstance(pointer['signature'], str) or not 0 < len(pointer['signature']) <= 2048):
         raise ValueError('Invalid signed release pointer')
     with tempfile.TemporaryDirectory() as directory:
         signers, signature = (Path(directory) / name for name in ('signers', 'signature'))
-        signers.write_text(f'gosha-owner namespaces="{NAMESPACE}" {public}\n')
+        signers.write_text(''.join(f'gosha-owner namespaces="{NAMESPACE}" {key}\n'
+                                   for key in public_keys), encoding='ascii')
         signature.write_text(pointer['signature'], encoding='ascii')
         subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', signers, '-I', 'gosha-owner',
                         '-n', NAMESPACE, '-s', signature], input=canonical(manifest),
@@ -198,14 +223,34 @@ def read_pointer():
     return manifest
 
 
-def reserve(sha, ci, run, private_token, public_token, *, automatic):
+def read_pointer():
+    _, pointer = read_branch(REF, 'current.json')
+    return verified_pointer(pointer)
+
+
+def request_entries(entries):
+    if not isinstance(entries, list):
+        raise ValueError('Invalid request ledger')
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError('Invalid request ledger entry')
+        basic = {'sha', 'ci_run_id', 'run_id'}
+        if (set(entry) != basic and (set(entry) != basic | {'mode', 'baseline'}
+                                    or entry['mode'] != 'routine'
+                                    or not routine_policy.valid_sha(entry['baseline'])
+                                    or entry['baseline'] == entry['sha'])):
+            raise ValueError('Invalid request ledger mode')
+        if (not routine_policy.valid_sha(entry['sha'])
+                or any(type(entry[key]) is not int or entry[key] <= 0
+                       for key in ('ci_run_id', 'run_id'))):
+            raise ValueError('Invalid request ledger identity')
+    return entries
+
+
+def reserve(sha, ci, run, private_token, public_token, *, automatic, routine_baseline=''):
     parent, entries = read_branch(REQUEST_REF, 'requests.json')
     entries = [] if entries is None and parent is None else entries
-    if (not isinstance(entries, list)
-            or any(set(entry) != {'sha', 'ci_run_id', 'run_id'} or not SHA.fullmatch(entry['sha'])
-                   or any(type(entry[key]) is not int or entry[key] <= 0 for key in ('ci_run_id', 'run_id'))
-                   for entry in entries)):
-        raise ValueError('Invalid request ledger')
+    entries = request_entries(entries)
     if any(entry['sha'] == sha for entry in entries):
         raise NotReady('This SHA has already been requested')
     previous_resolved(entries, public_token)
@@ -214,19 +259,55 @@ def reserve(sha, ci, run, private_token, public_token, *, automatic):
                    public_token)['workflow_runs']
         if any(item['id'] != run for item in runs):
             raise NotReady('Another public release is waiting')
-    verify_forward(read_pointer().get('sha'), sha, private_token)
+    baseline = read_pointer().get('sha')
+    if routine_baseline and (not automatic or baseline != routine_baseline
+                             or not routine_policy.valid_sha(routine_baseline)):
+        raise NotReady('Signed baseline changed before routine reservation')
+    verify_forward(baseline, sha, private_token)
     if automatic and branch_head(private_token, api) != sha:
         raise NotReady('Private branch advanced before reservation')
-    data = canonical([*entries, {'sha': sha, 'ci_run_id': ci, 'run_id': run}])
+    entry = {'sha': sha, 'ci_run_id': ci, 'run_id': run}
+    if routine_baseline:
+        entry.update(mode='routine', baseline=routine_baseline)
+    data = canonical([*entries, entry])
     # No force push: a racer using the same old state cannot reach approval.
     write_branch(REQUEST_REF, 'requests.json', data, parent)
 
 
-def publish(data):
+def publish(data, *, routine_baseline=''):
     parent, previous = read_branch(REF, 'current.json')
+    if routine_baseline and verified_pointer(previous).get('sha') != routine_baseline:
+        raise ValueError('Signed baseline changed before routine publication')
     if previous and previous['manifest']['sequence'] >= json.loads(data)['manifest']['sequence']:
         raise ValueError('An equal or newer release has already been published')
     write_branch(REF, 'current.json', data, parent)
+
+
+def publish_routine(env=None):
+    """The unattended job never receives the owner/controller signing key."""
+    env = os.environ if env is None else env
+    pem = env.pop('GOSHA_APP_SIGNING_KEY', '')
+    sha = env['TESTED_SHA']
+    baseline = env['BASELINE_SHA']
+    ci, run = int(env['PRIVATE_CI_RUN']), int(env['CONTROL_RUN_ID'])
+    seq = int(env['CONTROL_SEQUENCE'])
+    if env.get('RELEASE_MODE') != 'routine' or env.get('REQUEST_SHA') != sha:
+        raise ValueError('Routine mode or exact SHA mismatch')
+    # Revalidate the original schedule, current signed baseline, reservation,
+    # and distinct app-only key immediately before signing.
+    public = app_public(env, required=True)
+    _, entries = read_branch(REQUEST_REF, 'requests.json')
+    entries = request_entries(entries)
+    current = read_pointer()
+    routine_policy.authorize('routine', env.get('ROUTINE_ENABLED'), baseline, sha, ci, run,
+                             entries, current, lambda _: None, env)
+    if entries[-1] != {'sha': sha, 'ci_run_id': ci, 'run_id': run,
+                       'mode': 'routine', 'baseline': baseline}:
+        raise ValueError('Routine reservation mode or baseline differs')
+    if current['sequence'] >= seq:
+        raise ValueError('A newer or equal release has already been published')
+    publish(envelope(sha, run, seq, pem, public),
+            routine_baseline=baseline)
 
 
 def write_branch(ref, filename, data, parent):
@@ -244,7 +325,7 @@ def write_branch(ref, filename, data, parent):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=('test', 'request', 'approval', 'publish'))
+    parser.add_argument('operation', choices=('test', 'request', 'approval', 'publish', 'routine-publish'))
     args = parser.parse_args()
     try:
         if args.operation == 'test':
@@ -258,22 +339,30 @@ def main():
                 ci = verify_ci(sha, private_token)
             else:
                 sha, ci = discover(private_token)
-            # Shadow-only for Gosha: the existing signer also authorizes controller
-            # migrations. Never select an unreviewed signing path with that key.
-            if automatic and os.environ.get('GOSHA_ROUTINE_PREVIEW') == '1':
+            mode, baseline = 'legacy', ''
+            if automatic and os.environ.get('ROUTINE_ENABLED') == '1':
+                signed_baseline = read_pointer().get('sha', '')
+                mode, baseline = routine_policy.select('gosha', '1', signed_baseline, sha, private_token, api)
+                if mode == 'routine':
+                    app_public(required=True)
+            elif automatic and os.environ.get('GOSHA_ROUTINE_PREVIEW') == '1':
                 try:
                     baseline = read_pointer().get('sha', '')
-                    mode, _ = routine_policy.select('gosha', '1', baseline, sha, private_token, api)
-                    print('Routine policy preview: ' + mode + '; owner approval unchanged')
+                    preview, _ = routine_policy.select('gosha', '1', baseline, sha, private_token, api)
+                    print('Routine policy preview: ' + preview + '; owner approval unchanged')
                 except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
                     print('Routine policy preview unavailable; owner approval unchanged')
+                baseline = ''
             reserve(sha, ci, int(os.environ['CONTROL_RUN_ID']), private_token, os.environ['GH_TOKEN'],
-                    automatic=automatic)
+                    automatic=automatic, routine_baseline=baseline if mode == 'routine' else '')
             with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
-                output.write(f'sha={sha}\n')
+                output.write(f'sha={sha}\nmode={mode}\nbaseline={baseline}\nci={ci}\n')
         elif args.operation == 'approval':
             verify_approval(int(os.environ['CONTROL_RUN_ID']), os.environ['GH_TOKEN'])
             print('Owner approval verified for the current public workflow run')
+        elif args.operation == 'routine-publish':
+            publish_routine()
+            print('Signed application-only manifest published')
         else:
             if os.environ['REQUEST_SHA'] != os.environ['TESTED_SHA']:
                 raise ValueError('Approved SHA and tested SHA differ')
