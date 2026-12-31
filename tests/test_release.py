@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -153,3 +154,118 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(release.read_branch(release.REQUEST_REF, 'requests.json')[1], [1])
             self.assertEqual(command('--git-dir', origin, 'ls-tree', '--name-only', release.REF), b'current.json')
             self.assertEqual(command('--git-dir', origin, 'rev-list', '--count', release.REF), b'2')
+
+
+class RoutineGoshaTests(unittest.TestCase):
+    old, new = 'a' * 40, 'b' * 40
+    owner_public = 'ssh-ed25519 OWNER'
+    app_public = 'ssh-ed25519 APP'
+
+    def setup_env(self, **changes):
+        return dict(GITHUB_EVENT_NAME='schedule', GITHUB_REF='refs/heads/main',
+                    GITHUB_REF_PROTECTED='true', GITHUB_ACTOR_ID=str(release.OWNER_ID),
+                    GITHUB_ACTOR='ivanovanatolyi1-rgb', GITHUB_TRIGGERING_ACTOR='ivanovanatolyi1-rgb',
+                    GITHUB_RUN_ATTEMPT='1', ROUTINE_ENABLED='1', RELEASE_MODE='routine',
+                    REQUEST_SHA=self.new, TESTED_SHA=self.new, BASELINE_SHA=self.old,
+                    PRIVATE_CI_RUN='11', CONTROL_RUN_ID='22', CONTROL_SEQUENCE='3',
+                    SIGNING_PUBLIC=self.owner_public, GOSHA_APP_SIGNING_PUBLIC=self.app_public,
+                    GOSHA_APP_SIGNING_KEY='isolated fixture', **changes)
+
+    def reservation(self):
+        return dict(sha=self.new, ci_run_id=11, run_id=22, mode='routine', baseline=self.old)
+
+    def test_legacy_and_routine_ledger_entries_validate(self):
+        legacy = dict(sha=self.old, ci_run_id=1, run_id=2)
+        self.assertEqual(release.request_entries([legacy, self.reservation()]), [legacy, self.reservation()])
+        for bad in (dict(self.reservation(), mode='legacy'),
+                    dict(self.reservation(), baseline=self.new),
+                    dict(self.reservation(), ci_run_id=True), {**legacy, 'unknown': 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.request_entries([bad])
+
+    def test_reservation_binds_mode_and_exact_signed_baseline(self):
+        with patch.object(release, 'read_branch', return_value=(None, None)), patch.object(
+                release, 'write_branch') as write, patch.object(
+                release, 'api', return_value={'workflow_runs': []}), patch.object(
+                release, 'read_pointer', return_value={'sha': self.old}), patch.object(
+                release, 'verify_forward'), patch.object(release, 'branch_head', return_value=self.new):
+            for baseline in ('c' * 40, 'bad'):
+                with self.assertRaises(release.NotReady):
+                    release.reserve(self.new, 11, 22, 'private', 'public', automatic=True,
+                                    routine_baseline=baseline)
+            write.assert_not_called()
+            release.reserve(self.new, 11, 22, 'private', 'public', automatic=True,
+                            routine_baseline=self.old)
+            self.assertEqual(json.loads(write.call_args.args[2]), [self.reservation()])
+
+    def test_routine_signing_only_for_exact_original_schedule_and_reservation(self):
+        current = dict(sha=self.old, sequence=2)
+        baseline_env = self.setup_env()
+        with patch.object(release, 'read_branch', return_value=('branch', [self.reservation()])) as rb, \
+                patch.object(release, 'read_pointer', return_value=current) as rp, \
+                patch.object(release, 'envelope', return_value=b'fixture') as sign, \
+                patch.object(release, 'publish') as publish:
+            for changes in ({'ROUTINE_ENABLED':'0'}, {'GITHUB_EVENT_NAME':'workflow_dispatch'},
+                            {'GITHUB_REF_PROTECTED':'false'}, {'GITHUB_RUN_ATTEMPT':'2'},
+                            {'GITHUB_ACTOR_ID':'0'}, {'RELEASE_MODE':'legacy'},
+                            {'REQUEST_SHA':self.old}, {'TESTED_SHA':self.old},
+                            {'PRIVATE_CI_RUN':'12'}, {'CONTROL_RUN_ID':'23'},
+                            {'CONTROL_SEQUENCE':'2'}, {'BASELINE_SHA':'c'*40},
+                            {'GOSHA_APP_SIGNING_PUBLIC':self.owner_public},
+                            {'GOSHA_APP_SIGNING_PUBLIC':''},
+                            {'TIM_RELEASE_SIGNING_PUBLIC':self.app_public},
+                            {'TIM_CONTROLLER_MIGRATION_PUBLIC':self.app_public}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    release.publish_routine({**baseline_env, **changes})
+            for bad_entries in ([], [dict(sha=self.new, ci_run_id=11, run_id=22)],
+                                [dict(self.reservation(), baseline='c'*40)]):
+                rb.return_value = ('branch', bad_entries)
+                with self.assertRaises(ValueError):
+                    release.publish_routine(dict(baseline_env))
+            rb.return_value = ('branch', [self.reservation()])
+            rp.return_value = dict(sha='c'*40, sequence=2)
+            with self.assertRaises(ValueError):
+                release.publish_routine(dict(baseline_env))
+            rp.return_value = current
+            sign.assert_not_called()
+            publish.assert_not_called()
+            release.publish_routine(dict(baseline_env))
+            sign.assert_called_once_with(self.new, 22, 3, 'isolated fixture', self.app_public)
+            publish.assert_called_once_with(b'fixture', routine_baseline=self.old)
+
+    def test_two_application_keys_verify_but_app_key_cannot_authorize_controller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def key(name):
+                p = root / name
+                subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',p],check=True)
+                return p, ' '.join(p.with_suffix('.pub').read_text().split()[:2])
+            owner, public_owner = key('owner')
+            app, public_app = key('app')
+            other, public_other = key('untrusted')
+            owner_envelope = json.loads(release.envelope(self.old, 10, 1, owner.read_text(), public_owner))
+            app_envelope = json.loads(release.envelope(self.new, 11, 2, app.read_text(), public_app))
+            bad_envelope = json.loads(release.envelope(self.new, 12, 2, other.read_text(), public_other))
+            with patch.dict(os.environ, {'SIGNING_PUBLIC':public_owner,
+                                         'GOSHA_APP_SIGNING_PUBLIC':public_app}, clear=True):
+                self.assertEqual(release.verified_pointer(owner_envelope)['sha'], self.old)
+                self.assertEqual(release.verified_pointer(app_envelope)['sha'], self.new)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    release.verified_pointer(bad_envelope)
+                with patch.object(release, 'read_branch', return_value=('parent', app_envelope)), \
+                        patch.object(release, 'write_branch') as write:
+                    with self.assertRaises(ValueError):
+                        release.publish(release.canonical(app_envelope), routine_baseline=self.old)
+                    write.assert_not_called()
+            # A valid app key signature in the root-controller namespace is
+            # rejected by the existing independent controller trust file.
+            manifest = root / 'controller.manifest'
+            manifest.write_text('isolated controller fixture\n')
+            subprocess.run(['ssh-keygen','-Y','sign','-f',app,'-n','gosha-controller-v1',manifest],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            signers = root / 'controller-signers'
+            signers.write_text('gosha-controller-owner namespaces="gosha-controller-v1" '+public_owner+'\n')
+            result = subprocess.run(['ssh-keygen','-Y','verify','-f',signers,'-I','gosha-controller-owner',
+                                     '-n','gosha-controller-v1','-s',manifest.with_suffix('.manifest.sig')],
+                                    input=manifest.read_bytes(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.assertNotEqual(result.returncode, 0)

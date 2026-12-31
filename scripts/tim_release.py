@@ -149,7 +149,19 @@ def sign(sha,run_id,sequence,files,pem,public):
 
 
 def main():
-    if sys.argv[1:]==['verify']:
+    if sys.argv[1:]==['review-probe']:
+        if (os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+                or os.environ.get('GITHUB_REF') != 'refs/heads/main'
+                or os.environ.get('GITHUB_REF_PROTECTED') != 'true'
+                or os.environ.get('GITHUB_ACTOR_ID') != str(release.OWNER_ID)
+                or os.environ.get('GITHUB_ACTOR') != routine_policy.OWNER
+                or os.environ.get('GITHUB_TRIGGERING_ACTOR') != routine_policy.OWNER
+                or os.environ.get('GITHUB_RUN_ATTEMPT') != '1'):
+            raise ValueError('Probe requires original protected-main owner run')
+        verify_owner(int(os.environ['GITHUB_RUN_ID']), os.environ['GH_TOKEN'],
+                     environment=routine_policy.REVIEW)
+        print('Keyless exception-review gate verified; no release was signed or published')
+    elif sys.argv[1:]==['verify']:
         automatic = os.environ.get('REQUEST_AUTOMATIC') == 'true'
         requested = os.environ.get('REQUEST_SHA', '')
         if not automatic and not release.SHA.fullmatch(requested):

@@ -52,14 +52,21 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.checked.outputs.sha }}
+      mode: ${{ steps.checked.outputs.mode }}
+      baseline: ${{ steps.checked.outputs.baseline }}
+      ci: ${{ steps.checked.outputs.ci }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - id: checked
         env:
           REQUEST_SHA: ${{ inputs.sha }}
           SIGNING_PUBLIC: ${{ vars.GOSHA_APPROVER_SSH_PUBLIC_KEY }}
+          GOSHA_APP_SIGNING_PUBLIC: ${{ vars.GOSHA_APP_SIGNING_PUBLIC }}
+          TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
+          TIM_CONTROLLER_MIGRATION_PUBLIC: ${{ vars.TIM_CONTROLLER_MIGRATION_PUBLIC }}
           REQUEST_OPERATION: ${{ inputs.operation }}
           GOSHA_ROUTINE_PREVIEW: ${{ vars.GOSHA_ROUTINE_PREVIEW }}
+          ROUTINE_ENABLED: ${{ vars.GOSHA_ROUTINE_RELEASE }}
           GH_TOKEN: ${{ github.token }}
           CONTROL_RUN_ID: ${{ github.run_id }}
           GOSHA_PRIVATE_CI_TOKEN: ${{ secrets.GOSHA_PRIVATE_CI_TOKEN }}
@@ -73,7 +80,9 @@ jobs:
 
   publish:
     name: Approve exact SHA ${{ needs.private-ci.outputs.sha }}
-    if: needs.private-ci.outputs.sha != ''
+    if: >-
+      needs.private-ci.outputs.sha != '' &&
+      (needs.private-ci.outputs.mode == 'legacy' || needs.private-ci.outputs.mode == 'review')
     needs: private-ci
     environment: gosha-production
     concurrency:
@@ -99,3 +108,40 @@ jobs:
           SIGNING_KEY: ${{ secrets.GOSHA_RELEASE_SIGNING_KEY }}
           SIGNING_PUBLIC: ${{ vars.GOSHA_APPROVER_SSH_PUBLIC_KEY }}
         run: python3 scripts/release.py publish
+
+  routine-publish:
+    name: Automatic application release ${{ needs.private-ci.outputs.sha }}
+    if: >-
+      needs.private-ci.outputs.sha != '' &&
+      needs.private-ci.outputs.mode == 'routine' &&
+      github.event_name == 'schedule' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1 &&
+      vars.GOSHA_ROUTINE_RELEASE == '1'
+    needs: private-ci
+    environment: gosha-app-production
+    concurrency:
+      group: gosha-manifest-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Sign and publish the exact tested SHA
+        env:
+          REQUEST_SHA: ${{ needs.private-ci.outputs.sha }}
+          TESTED_SHA: ${{ needs.private-ci.outputs.sha }}
+          RELEASE_MODE: ${{ needs.private-ci.outputs.mode }}
+          BASELINE_SHA: ${{ needs.private-ci.outputs.baseline }}
+          PRIVATE_CI_RUN: ${{ needs.private-ci.outputs.ci }}
+          CONTROL_RUN_ID: ${{ github.run_id }}
+          CONTROL_SEQUENCE: ${{ github.run_number }}
+          ROUTINE_ENABLED: ${{ vars.GOSHA_ROUTINE_RELEASE }}
+          SIGNING_PUBLIC: ${{ vars.GOSHA_APPROVER_SSH_PUBLIC_KEY }}
+          GOSHA_APP_SIGNING_PUBLIC: ${{ vars.GOSHA_APP_SIGNING_PUBLIC }}
+          TIM_RELEASE_SIGNING_PUBLIC: ${{ vars.TIM_RELEASE_SIGNING_PUBLIC }}
+          TIM_CONTROLLER_MIGRATION_PUBLIC: ${{ vars.TIM_CONTROLLER_MIGRATION_PUBLIC }}
+          GOSHA_APP_SIGNING_KEY: ${{ secrets.GOSHA_APP_SIGNING_KEY }}
+        run: python3 scripts/release.py routine-publish

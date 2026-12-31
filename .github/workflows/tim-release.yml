@@ -8,19 +8,44 @@ on:
     inputs:
       sha:
         description: Exact merged and tested Tim commit
-        required: true
+        required: false
         type: string
+      review_probe:
+        description: Verify the keyless exception-review gate only (no publication)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  review-probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.review_probe &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor == 'ivanovanatolyi1-rgb' && github.triggering_actor == 'ivanovanatolyi1-rgb' &&
+      github.run_attempt == 1
+    environment: routine-release-review
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact owner review on the keyless environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/tim_release.py review-probe
+
   verify:
     if: >-
       github.ref == 'refs/heads/main' && github.ref_protected &&
       github.actor == 'ivanovanatolyi1-rgb' && github.triggering_actor == 'ivanovanatolyi1-rgb' &&
       github.run_attempt == 1 &&
-      (github.event_name == 'workflow_dispatch' ||
+      ((github.event_name == 'workflow_dispatch' && !inputs.review_probe) ||
        (github.event_name == 'schedule' && vars.TIM_AUTO_RELEASE_ENABLED == '1'))
     environment: gosha-ci-read
     concurrency:
