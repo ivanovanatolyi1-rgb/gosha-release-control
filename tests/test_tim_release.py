@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import sys
 import unittest
 from unittest.mock import patch
@@ -9,6 +10,26 @@ import tim_release as t
 
 
 class TimPublicReleaseTests(unittest.TestCase):
+    def test_review_probe_checks_owner_gate_without_signing_or_publishing(self):
+        env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REF='refs/heads/main',
+                   GITHUB_REF_PROTECTED='true', GITHUB_ACTOR_ID=str(t.release.OWNER_ID),
+                   GITHUB_ACTOR=t.routine_policy.OWNER, GITHUB_TRIGGERING_ACTOR=t.routine_policy.OWNER,
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='42', GH_TOKEN='fixture')
+        with patch.object(sys, 'argv', ['tim_release.py','review-probe']), \
+                patch.object(t,'verify_owner') as verify, patch.object(t,'sign') as sign, \
+                patch.object(t.release,'write_branch') as write:
+            for name in ('GITHUB_EVENT_NAME','GITHUB_REF','GITHUB_REF_PROTECTED','GITHUB_ACTOR_ID',
+                         'GITHUB_ACTOR','GITHUB_TRIGGERING_ACTOR','GITHUB_RUN_ATTEMPT'):
+                with patch.dict(os.environ, {**env, name:'wrong'}, clear=True):
+                    with self.assertRaises(ValueError):
+                        t.main()
+            verify.assert_not_called()
+            with patch.dict(os.environ, env, clear=True):
+                t.main()
+            verify.assert_called_once_with(42, 'fixture', environment=t.routine_policy.REVIEW)
+            sign.assert_not_called()
+            write.assert_not_called()
+
     def test_require_exact_owner_and_environment(self):
         def decisions(state,ident,env):
             return lambda *_:[dict(state=state,user={'id':ident},environments=[{'name':env}])]
